@@ -315,14 +315,21 @@ navicat_running() {
 
 navicat_window_open() {
   if command -v xdotool >/dev/null 2>&1; then
-    xdotool search --onlyvisible --class navicat >/dev/null 2>&1 && return 0
-    xdotool search --onlyvisible --name 'Navicat' >/dev/null 2>&1 && return 0
+    local window_id window_class class_lower
+    while IFS= read -r window_id; do
+      [[ -n "$window_id" ]] || continue
+      window_class=$(xdotool getwindowclassname "$window_id" 2>/dev/null || true)
+      class_lower=${window_class,,}
+      if [[ "$class_lower" =~ (^|[.])navicat([.]|$) ]]; then
+        return 0
+      fi
+    done < <(xdotool search --onlyvisible --name '.*' 2>/dev/null || true)
     return 1
   fi
 
   if command -v wmctrl >/dev/null 2>&1; then
     wmctrl -lx 2>/dev/null | awk '
-      tolower($3) ~ /(^|[.])navicat([.]|$)/ || tolower($0) ~ /navicat premium/ { found = 1 }
+      tolower($3) ~ /(^|[.])navicat([.]|$)/ { found = 1 }
       END { exit found ? 0 : 1 }
     '
     return $?

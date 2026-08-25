@@ -25,6 +25,14 @@ assert_contains() {
   printf '%s' "$haystack" | perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' | grep -Fq -- "$needle" || fail "missing output: $needle"
 }
 
+assert_not_contains() {
+  local needle=$1
+  local haystack=$2
+  if printf '%s' "$haystack" | perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' | grep -Fq -- "$needle"; then
+    fail "unexpected output: $needle"
+  fi
+}
+
 create_config() {
   local config_dir=$1
 
@@ -61,8 +69,22 @@ EOF
 
   cat >"$fake_bin/xdotool" <<'EOF'
 #!/bin/bash
+if [[ "${NAVICAT_TEST_FALSE_TITLE_MATCH:-0}" == "1" ]]; then
+  if [[ "$1" == "search" && "$4" == ".*" ]]; then
+    printf '123\n'
+    exit 0
+  fi
+  if [[ "$1" == "getwindowclassname" && "$2" == "123" ]]; then
+    printf 'konsole\n'
+    exit 0
+  fi
+fi
 if [[ "$1" == "search" && -f "$NAVICAT_TEST_STATE/window-open" ]]; then
   printf '123\n'
+  exit 0
+fi
+if [[ "$1" == "getwindowclassname" && "$2" == "123" && -f "$NAVICAT_TEST_STATE/window-open" ]]; then
+  printf 'navicat.Premium\n'
   exit 0
 fi
 exit 1
@@ -234,6 +256,34 @@ test_reset_can_auto_close_window_before_reset() {
   assert_contains "RESTORED_CLOUD_SESSIONS=1" "$output"
 }
 
+test_title_match_with_non_navicat_class_is_ignored() {
+  local work_dir fake_bin config_dir output
+
+  work_dir=$(mktemp -d)
+  TEMP_DIRS+=("$work_dir")
+  fake_bin="$work_dir/bin"
+  config_dir="$work_dir/navicat"
+  mkdir -p "$work_dir/state"
+  create_config "$config_dir"
+  create_reset_fakes "$fake_bin"
+
+  output=$(
+    printf 'y\n' |
+      env \
+        HOME="$work_dir/home" \
+        LC_ALL=C \
+        LANG=C \
+        NAVICAT_MANAGER_SKIP_SELF_UPDATE=1 \
+        NAVICAT_TEST_FALSE_TITLE_MATCH=1 \
+        NAVICAT_TEST_STATE="$work_dir/state" \
+        PATH="$fake_bin:/usr/bin:/bin" \
+        "$SCRIPT_UNDER_TEST" reset --dry-run --config-dir "$config_dir" 2>&1
+  )
+
+  assert_contains "[dry-run] Would reset dconf path:" "$output"
+  assert_not_contains "Close Navicat automatically?" "$output"
+}
+
 test_reset_interrupt_restores_original_config() {
   local result status output
 
@@ -291,6 +341,7 @@ test_reset_timeout_keeps_recovery_copy() {
 test_self_update_continues_original_args
 test_reset_continues_after_window_closes
 test_reset_can_auto_close_window_before_reset
+test_title_match_with_non_navicat_class_is_ignored
 test_reset_interrupt_restores_original_config
 test_reset_timeout_keeps_recovery_copy
 printf 'navicat-manager regression tests passed\n'
