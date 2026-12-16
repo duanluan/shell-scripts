@@ -3,8 +3,8 @@
 # title:         github-mirror-axel.sh
 # description:   一个 axel 包装脚本，用于通过镜像加速 GitHub 下载
 # author:        duanluan<duanluan@outlook.com>
-# date:          2026-07-07
-# version:       v3.6
+# date:          2026-12-16
+# version:       v3.7
 # usage:         github-mirror-axel.sh <output_file> <url>
 #
 # description_zh:
@@ -14,6 +14,12 @@
 #   来加速下载。其他 URL 则保持不变。
 #
 # changelog:
+#   v3.7 (2026-12-16)：
+#     - 修复: 低速检测改用文件已分配块数，避免 axel 多连接稀疏写入时误判正常下载为低速
+#     - 修复: 切换镜像和失败时保留 .part 与 .st 并跨镜像续传，不再删除已下载进度
+#     - 修复: 移除 axel 的 -k 参数（它表示跳过 HTTPS 证书校验，不是保留断点）
+#     - 调整: 每个镜像最多尝试一次，直连最多尝试两次；141 仅确认文件完整时按成功处理
+#     - 修复: 自更新改用唯一临时文件、curl --fail、bash -n 校验和原子替换；版本号按段比较
 #   v3.6 (2026-07-07)：自我更新完成后，自动继续执行原下载参数
 #   v3.5 (2026-07-03)：commit patch 直接使用原始 GitHub 地址；镜像全部失败后再尝试原始地址
 #   v3.4 (2026-04-18)：修复 axel 下载到 100% 后以 141(SIGPIPE) 退出时被误判失败的问题
@@ -45,7 +51,6 @@
 
 OUTPUT_FILE="$1"
 ORIGINAL_URL="$2"
-MAX_RETRIES=3          # 最大重试次数
 MIN_SPEED_KB=50        # 最低速度阈值 KB/s
 CHECK_INTERVAL=15      # 检查间隔 (秒)
 
@@ -65,6 +70,21 @@ get_file_size() {
     else
         stat -c %s "$1"
     fi
+}
+
+get_allocated_bytes() {
+    if [ ! -f "$1" ]; then echo 0; return; fi
+    local blocks
+    # 已分配块数（512 字节单位）能反映真实写入量，稀疏空洞不计入
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        blocks=$(stat -f %b "$1" 2>/dev/null || echo 0)
+    else
+        blocks=$(stat -c %b "$1" 2>/dev/null || echo 0)
+    fi
+    if ! [[ "$blocks" =~ ^[0-9]+$ ]]; then
+        blocks=0
+    fi
+    echo $((blocks * 512))
 }
 
 get_remote_file_size() {
@@ -97,18 +117,23 @@ is_download_complete() {
         return 1
     fi
 
+    # 仍有进度文件说明 axel 还没下完或还没完成收尾
+    if [ -f "$path.st" ]; then
+        return 1
+    fi
+
     local_size=$(get_file_size "$path")
     if ! [[ "$local_size" =~ ^[0-9]+$ ]] || [ "$local_size" -le 0 ]; then
         return 1
     fi
 
     remote_size=$(get_remote_file_size "$url" || true)
-    if [ -n "$remote_size" ] && [ "$local_size" -eq "$remote_size" ]; then
-        return 0
+    if [ -z "$remote_size" ]; then
+        # 拿不到远端大小时无法确认文件完整，不按成功处理
+        return 1
     fi
 
-    # axel 正常完成后会移除 .st；141 是 SIGPIPE，常见于进度输出收尾阶段。
-    if [ ! -f "$path.st" ]; then
+    if [ "$local_size" -eq "$remote_size" ]; then
         return 0
     fi
 
@@ -136,21 +161,43 @@ declare -a proxies=(
 # ===================================================
 # 自我更新检查逻辑
 # ===================================================
+is_version_newer() {
+    local local_ver="${1#v}"
+    local remote_ver="${2#v}"
+    awk -v l="$local_ver" -v r="$remote_ver" 'BEGIN {
+        nl = split(l, L, ".");
+        nr = split(r, R, ".");
+        n = (nl > nr ? nl : nr);
+        for (i = 1; i <= n; i++) {
+            lv = (i <= nl ? L[i] + 0 : 0);
+            rv = (i <= nr ? R[i] + 0 : 0);
+            if (rv > lv) exit 0;
+            if (rv < lv) exit 1;
+        }
+        exit 1;
+    }'
+}
+
 check_self_update() {
     local force_check=$1
     shift
-    local current_time=$(date +%s)
+    local current_time last_check elapsed current_ver num_proxies random_index selected_entry
+    local p_type p_url target_url tmp_script remote_ver install_tmp
+
+    current_time=$(date +%s)
 
     # ---------------------------------------------------
     # 冷却检查逻辑
     # ---------------------------------------------------
     if [ "$force_check" != "true" ]; then
         if [ -f "$LAST_CHECK_FILE" ]; then
-            last_check=$(cat "$LAST_CHECK_FILE")
-            elapsed=$((current_time - last_check))
-            if [ $elapsed -lt $CHECK_COOLDOWN ]; then
-                # 仍在冷却时间内，跳过自动检查
-                return
+            last_check=$(cat "$LAST_CHECK_FILE" 2>/dev/null)
+            if [[ "$last_check" =~ ^[0-9]+$ ]]; then
+                elapsed=$((current_time - last_check))
+                if [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt "$CHECK_COOLDOWN" ]; then
+                    # 仍在冷却时间内，跳过自动检查
+                    return
+                fi
             fi
         fi
     fi
@@ -164,7 +211,7 @@ check_self_update() {
     num_proxies=${#proxies[@]}
     selected_entry=""
     if [ "$num_proxies" -gt 0 ]; then
-        random_index=$(($RANDOM % $num_proxies))
+        random_index=$((RANDOM % num_proxies))
         selected_entry="${proxies[$random_index]}"
     fi
 
@@ -186,49 +233,64 @@ check_self_update() {
     # 准备缓存目录
     mkdir -p "$(dirname "$LAST_CHECK_FILE")"
 
-    # 下载到临时文件
-    tmp_script="/tmp/github-mirror-axel.sh.tmp"
-    curl -sL --connect-timeout 10 -o "$tmp_script" "$target_url"
+    # 下载到唯一临时文件
+    tmp_script=$(mktemp "${TMPDIR:-/tmp}/github-mirror-axel.sh.XXXXXX") || {
+        echo "❌ 检查更新失败：无法创建临时文件。"
+        if [ "$force_check" = "true" ]; then exit 1; fi
+        return
+    }
 
-    if [ ! -s "$tmp_script" ]; then
+    if ! curl -fsSL --connect-timeout 10 -o "$tmp_script" "$target_url"; then
         echo "❌ 检查更新失败：无法下载脚本文件。"
         rm -f "$tmp_script"
         # 即使失败也记录时间，避免频繁报错
         echo "$current_time" > "$LAST_CHECK_FILE"
-        [ "$force_check" = "true" ] && exit 1 || return
+        if [ "$force_check" = "true" ]; then exit 1; fi
+        return
     fi
 
     # 记录最后检查时间
     echo "$current_time" > "$LAST_CHECK_FILE"
 
-    # 提取远程版本
+    # 提取远程版本并校验脚本完整性
     remote_ver=$(grep -m1 "# version:" "$tmp_script" | awk '{print $3}')
-
-    if [ -z "$remote_ver" ]; then
-        echo "❌ 检查更新失败：解析远程版本号错误。"
+    if [ -z "$remote_ver" ] || ! bash -n "$tmp_script" >/dev/null 2>&1; then
+        echo "❌ 检查更新失败：下载到的脚本无效。"
         rm -f "$tmp_script"
-        [ "$force_check" = "true" ] && exit 1 || return
+        if [ "$force_check" = "true" ]; then exit 1; fi
+        return
     fi
 
     # 比较版本号
-    ver_local=${current_ver#v}
-    ver_remote=${remote_ver#v}
-    need_update=$(awk -v l="$ver_local" -v r="$ver_remote" 'BEGIN {print (r > l) ? 1 : 0}')
-
-    if [ "$need_update" -eq 1 ]; then
+    if is_version_newer "$current_ver" "$remote_ver"; then
         echo "🎉 发现新版本: $remote_ver (当前: $current_ver)"
         echo "📦 正在更新..."
-        install_tmp=$(mktemp "${0}.tmp.XXXXXX")
-        cp "$tmp_script" "$install_tmp"
+        install_tmp=$(mktemp "${0}.tmp.XXXXXX") || {
+            echo "❌ 更新失败：无法创建临时文件。"
+            rm -f "$tmp_script"
+            if [ "$force_check" = "true" ]; then exit 1; fi
+            return
+        }
+        if ! cp "$tmp_script" "$install_tmp" || ! bash -n "$install_tmp" >/dev/null 2>&1; then
+            echo "❌ 更新失败：写入新脚本失败。"
+            rm -f "$install_tmp" "$tmp_script"
+            if [ "$force_check" = "true" ]; then exit 1; fi
+            return
+        fi
         chmod +x "$install_tmp"
-        mv "$install_tmp" "$0"
+        if ! mv -f "$install_tmp" "$0"; then
+            echo "❌ 更新失败：无法替换当前脚本: $0"
+            rm -f "$install_tmp" "$tmp_script"
+            if [ "$force_check" = "true" ]; then exit 1; fi
+            return
+        fi
         rm -f "$tmp_script"
         if [ "$force_check" = "true" ]; then
             echo "✅ 更新成功！请重新运行脚本。"
             exit 0
         fi
         echo "✅ 更新成功！继续执行原参数..."
-        LAST_CHECK_FILE="$LAST_CHECK_FILE" exec "$0" "$@"
+        exec "$0" "$@"
         echo "❌ 无法重新执行更新后的脚本: $0"
         exit 1
     else
@@ -256,83 +318,60 @@ if [ -z "$OUTPUT_FILE" ] || [ -z "$ORIGINAL_URL" ]; then
 fi
 
 # ===================================================
-# 主逻辑循环 (重试机制)
+# 主逻辑 (镜像切换 / 断点续传 / 低速切换)
 # ===================================================
-attempt=0
-success=false
-last_index=-1  # 用于记录上一次使用的代理索引，防止重试时重复
-used_proxy_indexes=""
-used_proxy_count=0
-domin=$(echo "$ORIGINAL_URL" | cut -f3 -d'/')
+domain=$(echo "$ORIGINAL_URL" | cut -f3 -d'/')
 is_github_url=false
 direct_github_patch=false
-max_attempt=$MAX_RETRIES
+proxy_order=()
+direct_attempts=1
 
-if [[ "$domin" == *"github.com"* ]] || [[ "$domin" == "raw.githubusercontent.com" ]]; then
+if [[ "$domain" == *"github.com"* ]] || [[ "$domain" == "raw.githubusercontent.com" ]]; then
     is_github_url=true
 fi
 
-if [[ "$domin" == "github.com" ]] && [[ "$ORIGINAL_URL" == */commit/*.patch* ]]; then
+if [[ "$domain" == "github.com" ]] && [[ "$ORIGINAL_URL" == */commit/*.patch* ]]; then
     direct_github_patch=true
-    max_attempt=0
-elif [ "$is_github_url" = true ] && [ ${#proxies[@]} -gt 0 ]; then
-    max_attempt=$((MAX_RETRIES + 1))
-else
-    max_attempt=0
+elif [ "$is_github_url" = true ]; then
+    # 打乱镜像顺序，每个镜像最多尝试一次
+    order_indexes=()
+    for i in "${!proxies[@]}"; do
+        order_indexes+=("$i")
+    done
+    count=${#order_indexes[@]}
+    for ((i = count - 1; i > 0; i--)); do
+        j=$((RANDOM % (i + 1)))
+        tmp=${order_indexes[i]}
+        order_indexes[i]=${order_indexes[j]}
+        order_indexes[j]=$tmp
+    done
+    for i in "${order_indexes[@]}"; do
+        proxy_order+=("${proxies[$i]}")
+    done
+    direct_attempts=2
 fi
 
-while [ $attempt -le $max_attempt ]; do
+total_attempts=$(( ${#proxy_order[@]} + direct_attempts ))
+attempt=0
+success=false
+
+while [ "$attempt" -lt "$total_attempts" ]; do
 
     # -----------------------------------------------
-    # 1. 代理选择逻辑 (含去重)
+    # 1. 选择本次尝试的 URL
     # -----------------------------------------------
-    num_proxies=${#proxies[@]}
     selected_entry=""
-    use_direct_fallback=false
-
-    if [ "$is_github_url" = true ] && [ "$direct_github_patch" = false ] && ([ $attempt -gt $MAX_RETRIES ] || [ "$used_proxy_count" -ge "$num_proxies" ]); then
-        use_direct_fallback=true
-    fi
-
-    # 仅针对 github.com 和 raw.githubusercontent.com 启用代理逻辑
-    if [ "$is_github_url" = true ] && [ "$direct_github_patch" = false ] && [ "$use_direct_fallback" = false ] && [ "$num_proxies" -gt 0 ]; then
-        # 生成随机索引
-        random_index=$(($RANDOM % $num_proxies))
-
-        # [逻辑优化] 如果代理多于1个，且随机到了上次失败的同一个，就强制重选
-        if [ "$num_proxies" -gt 1 ]; then
-            while [[ " $used_proxy_indexes " == *" $random_index "* ]]; do
-                random_index=$(($RANDOM % $num_proxies))
-            done
-        fi
-
-        last_index=$random_index
-        used_proxy_indexes="$used_proxy_indexes $random_index"
-        used_proxy_count=$((used_proxy_count + 1))
-        selected_entry="${proxies[$random_index]}"
-    fi
-
-    # -----------------------------------------------
-    # 2. 解析代理并构建 URL
-    # -----------------------------------------------
     proxy_type=""
     proxy_url=""
-
-    if [ -n "$selected_entry" ]; then
-        proxy_type=$(echo "$selected_entry" | cut -d':' -f1)
-        proxy_url=$(echo "$selected_entry" | cut -d':' -f2-)
-    fi
-
     url="$ORIGINAL_URL"
-    proxy_info="直连"
+    proxy_info=""
 
-    if [ "$direct_github_patch" = true ]; then
-        proxy_info="原始 GitHub 地址（commit patch）"
-    elif [ "$use_direct_fallback" = true ]; then
-        proxy_info="原始 GitHub 地址"
-    fi
-
-    if [ -n "$proxy_type" ]; then
+    if [ "$attempt" -lt "${#proxy_order[@]}" ]; then
+        selected_entry="${proxy_order[$attempt]}"
+        if [ -n "$selected_entry" ]; then
+            proxy_type=$(echo "$selected_entry" | cut -d':' -f1)
+            proxy_url=$(echo "$selected_entry" | cut -d':' -f2-)
+        fi
         if [ "$proxy_type" = "prefix" ]; then
             url="${proxy_url}${ORIGINAL_URL}"
             proxy_info="镜像: ${proxy_url}"
@@ -340,137 +379,148 @@ while [ $attempt -le $max_attempt ]; do
             others=$(echo "$ORIGINAL_URL" | cut -f4- -d'/')
             url="${proxy_url}${others}"
             proxy_info="镜像: ${proxy_url}"
+        else
+            proxy_type=""
+            url="$ORIGINAL_URL"
+            proxy_info="直连"
+        fi
+    else
+        direct_index=$((attempt - ${#proxy_order[@]} + 1))
+        if [ "$direct_github_patch" = true ]; then
+            proxy_info="原始 GitHub 地址（commit patch）"
+        elif [ "$is_github_url" = true ]; then
+            if [ "$direct_index" -gt 1 ]; then
+                proxy_info="原始 GitHub 地址（第 ${direct_index} 次尝试）"
+            else
+                proxy_info="原始 GitHub 地址"
+            fi
+        else
+            proxy_info="直连"
         fi
     fi
 
     # -----------------------------------------------
-    # 3. 输出状态信息
+    # 2. 输出状态信息
     # -----------------------------------------------
-    # 判定是否为最后一次尝试
-    is_last_attempt=false
-    if [ $attempt -eq $max_attempt ]; then
-        is_last_attempt=true
-    fi
-
-    if [ $attempt -eq 0 ]; then
+    if [ "$attempt" -eq 0 ]; then
         echo "🚀 开始下载 [$proxy_info]"
     else
         echo "--------------------------------------------------------"
         echo "🔄 第 $attempt 次重试 (切换 -> $proxy_info)"
-        if [ "$is_last_attempt" = true ]; then
-            echo "🛡️  这是最后一次尝试，已禁用低速检测！"
+    fi
+
+    # -----------------------------------------------
+    # 3. 准备输出文件: 处理残留文件、确认是否已完整
+    # -----------------------------------------------
+    if [ -f "$OUTPUT_FILE" ] && [ ! -f "$OUTPUT_FILE.st" ]; then
+        if is_download_complete "$OUTPUT_FILE" "$url"; then
+            echo "✅ 检测到已完整下载的文件，跳过下载。"
+            success=true
+            break
         fi
+        echo "⚠️  检测到残留文件但无进度信息，且无法确认完整，正在备份并重新开始..."
+        mv "$OUTPUT_FILE" "${OUTPUT_FILE}.bak.$(date +%s)"
+    elif [ ! -f "$OUTPUT_FILE" ] && [ -f "$OUTPUT_FILE.st" ]; then
+        echo "⚠️  检测到只有进度文件而没有输出文件，正在清理进度文件..."
+        rm -f "$OUTPUT_FILE.st"
     fi
 
     # -----------------------------------------------
     # 4. 启动下载与监控
     # -----------------------------------------------
-
-    # 检查“僵尸”文件
-    # 如果文件存在但 .st 不存在，axel 会因为无法断点续传而直接报错退出。
-    # 这种情况通常是上次下载失败残留的，我们将其备份以便重新下载。
-    if [ $attempt -eq 0 ] && [ -f "$OUTPUT_FILE" ] && [ ! -f "$OUTPUT_FILE.st" ]; then
-        echo "⚠️  检测到残留文件但无进度信息，正在备份并重新开始..."
-        mv "$OUTPUT_FILE" "${OUTPUT_FILE}.bak.$(date +%s)"
-    fi
-
-    # 后台启动 axel
-    # -n 4: 增加连接数到 4 (有时能提高稳定性)
-    # -a: 简洁进度条
-    # -o $1: 指定输出文件路径
-    # -k: 允许连接中断时不删除文件 (为可能的断点续传做准备，虽然换镜像通常不建议混用，但作为保险)
-    axel -n 4 -a -k -o "$OUTPUT_FILE" "$url" &
-    AXEL_PID=$!
-
-    # 初始化监控变量
-    start_delay=0
-    prev_size=$(get_file_size "$OUTPUT_FILE")
     download_failed=false
+    axel_reaped=false
 
-    # 监控循环 (静默运行)
-    while kill -0 $AXEL_PID 2>/dev/null; do
-        sleep $CHECK_INTERVAL
+    if [ -n "$proxy_type" ]; then
+        # 镜像下载: 后台启动 axel，按实际写入块数监控低速
+        prev_bytes=$(get_allocated_bytes "$OUTPUT_FILE")
+        axel -n 4 -a -o "$OUTPUT_FILE" "$url" &
+        AXEL_PID=$!
+        elapsed=0
 
-        # 再次检查进程是否还活着
-        if ! kill -0 $AXEL_PID 2>/dev/null; then break; fi
+        while kill -0 "$AXEL_PID" 2>/dev/null; do
+            sleep 1
+            elapsed=$((elapsed + 1))
 
-        curr_size=$(get_file_size "$OUTPUT_FILE")
-        diff=$((curr_size - prev_size))
+            if ! kill -0 "$AXEL_PID" 2>/dev/null; then
+                break
+            fi
 
-        # 启动缓冲期 (前 5 秒不杀，防止连接建立初期的波动)
-        if [ $start_delay -lt 1 ]; then
-            ((start_delay++))
-            prev_size=$curr_size
-            continue
+            if [ "$elapsed" -lt "$CHECK_INTERVAL" ]; then
+                continue
+            fi
+            elapsed=0
+
+            curr_bytes=$(get_allocated_bytes "$OUTPUT_FILE")
+            diff=$((curr_bytes - prev_bytes))
+            prev_bytes=$curr_bytes
+
+            # 文件被截断重写时重置基准，避免负数误判
+            if [ "$diff" -lt 0 ]; then
+                continue
+            fi
+
+            min_bytes=$((MIN_SPEED_KB * 1024 * CHECK_INTERVAL))
+            if [ "$diff" -lt "$min_bytes" ]; then
+                echo ""
+                echo "⚠️  检测到速度过低 (${CHECK_INTERVAL}s内实际写入均速 < ${MIN_SPEED_KB}KB/s)，准备切换..."
+                kill "$AXEL_PID" 2>/dev/null
+                wait "$AXEL_PID" 2>/dev/null
+                axel_exit=$?
+                axel_reaped=true
+                # axel 被 SIGTERM 结束时也可能返回 0，需确认文件确实完整才算成功
+                if [ "$axel_exit" -eq 0 ] && is_download_complete "$OUTPUT_FILE" "$url"; then
+                    download_failed=false
+                    exit_code=0
+                else
+                    download_failed=true
+                fi
+                break
+            fi
+        done
+
+        if [ "$download_failed" = false ] && [ "$axel_reaped" = false ]; then
+            wait "$AXEL_PID" 2>/dev/null
+            exit_code=$?
         fi
-
-        # 兜底逻辑：如果是最后一次尝试，跳过速度检测
-        if [ "$is_last_attempt" = true ]; then
-            prev_size=$curr_size
-            continue
-        fi
-
-        # 速度检查
-        # 计算当前间隔内的最低预期字节增量
-        min_bytes=$((MIN_SPEED_KB * 1024 * CHECK_INTERVAL))
-
-        # 只有在使用镜像代理时才检测低速切换，直连时不中断
-        if [ -n "$proxy_type" ] && [ $diff -lt $min_bytes ]; then
-            # 只有出错时才输出，先 echo 空行把进度条顶上去
-            echo ""
-            echo "⚠️  检测到速度过低 (15s内均速 < ${MIN_SPEED_KB}KB/s)，准备切换..."
-            kill $AXEL_PID 2>/dev/null
-            wait $AXEL_PID 2>/dev/null
-            download_failed=true
-            break
-        fi
-
-        prev_size=$curr_size
-    done
+    else
+        # 直连/原始地址下载: 不按速度中断，等待 axel 结束
+        axel -n 4 -a -o "$OUTPUT_FILE" "$url"
+        exit_code=$?
+    fi
 
     # -----------------------------------------------
     # 5. 结果判定
     # -----------------------------------------------
-
-    wait $AXEL_PID 2>/dev/null
-    exit_code=$?
-
     if [ "$download_failed" = true ]; then
-        # 速度慢主动停止，清理文件，准备重试
-        # 注意：这里我们删除了文件，因为换镜像后 offset 可能不同，重新开始比 resume 坏文件更安全
-        rm -f "$OUTPUT_FILE" "$OUTPUT_FILE.st"
-        ((attempt++))
-    elif [ $exit_code -eq 0 ]; then
+        # 保留 .part 与 .st，下一个镜像继续续传
+        attempt=$((attempt + 1))
+        continue
+    fi
+
+    if [ "$exit_code" -eq 0 ]; then
         success=true
         break
-    elif [ $exit_code -eq 141 ] && is_download_complete "$OUTPUT_FILE" "$url"; then
+    fi
+
+    if [ "$exit_code" -eq 141 ] && is_download_complete "$OUTPUT_FILE" "$url"; then
         echo ""
         echo "⚠️  axel 以 141(SIGPIPE) 退出，但文件已完整，按下载成功处理。"
         success=true
         break
-    else
-        # 非主动停止的异常退出 (如 404，连接被服务器重置等)
-        echo ""
-        echo "❌ axel 异常退出 (代码: $exit_code)。"
-
-        # 如果是直连且出现 403/404 错误，直接终止，不再尝试镜像
-        # 避免因权限问题或文件不存在导致的无效循环重试
-        if [ -z "$proxy_type" ]; then
-            echo "⛔ 直连模式下载失败（axel 退出码: $exit_code），不再重试。"
-            rm -f "$OUTPUT_FILE" "$OUTPUT_FILE.st"
-            exit 1
-        fi
-
-        # 如果不是最后一次，就清理重试
-        if [ "$is_last_attempt" = false ]; then
-            rm -f "$OUTPUT_FILE" "$OUTPUT_FILE.st"
-        fi
-        ((attempt++))
     fi
 
+    echo ""
+    echo "❌ axel 异常退出 (代码: $exit_code)。"
+
+    if [ "$attempt" -lt $((total_attempts - 1)) ]; then
+        echo "⚠️  保留已下载进度，继续下一次尝试..."
+    fi
+
+    attempt=$((attempt + 1))
 done
 
 if [ "$success" = false ]; then
-    echo "❌ 已达到最大重试次数 ($MAX_RETRIES)，下载失败。"
+    echo "❌ 已达到最大尝试次数 ($total_attempts)，下载失败；已保留下载进度，可重新运行继续续传。"
     exit 1
 fi
